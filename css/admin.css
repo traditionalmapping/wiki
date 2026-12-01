@@ -10,6 +10,7 @@
   letter-spacing: .04em;
   cursor: pointer;
 }
+.adm-ctrl[hidden] { display: none; }
 .adm-open:focus-visible { outline: 2px solid #6aa9ff; outline-offset: 2px; }
 /* MapLibre's own CSS makes every button inside a map control almost transparent on hover
    (".maplibregl-ctrl button:not(:disabled):hover"). These rules are more specific, so the
@@ -46,6 +47,8 @@
 .adm-title { color: #c9a24b; font-size: 14px; }
 .adm-user { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #888; font-size: 12px; }
 .adm-x { margin-left: auto; padding: 2px 8px; }
+.adm-signout { margin-left: auto; padding: 3px 9px; font-size: 12px; }
+.adm-signout + .adm-x { margin-left: 0; }
 
 .adm-tabs { display: flex; border-bottom: 1px solid #333; }
 .adm-tabs .adm-tab {

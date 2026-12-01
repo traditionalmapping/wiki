@@ -26,7 +26,7 @@
 //    changes (or dispatch a 'tm:date' event with the date as detail).
 //    Until that is wired, all arrows are shown.
 // ============================================================================
-const ADMIN_UID = '';
+const ADMIN_UID = 'mwJ2uqJoB2h2pyKGm6h9hJun5AJ3';
 
 const ADMIN_SIDES = [
   ['Germany', '#8b8f98'],
@@ -48,6 +48,8 @@ function initAdmin(map) {
     console.error('Admin: Firebase failed to start:', err);
     return;
   }
+
+  const WANTS_ADMIN = /[?&]admin\b/.test(location.search);
 
   // ----- helpers -----
   const el = (tag, cls, text) => {
@@ -355,7 +357,8 @@ function initAdmin(map) {
   }
 
   let openBtn = null;
-  const syncLabels = () => { if (openBtn) openBtn.textContent = isAdmin ? 'Admin' : 'Sign in'; };
+  let openWrap = null;
+  const syncLabels = () => { if (openWrap) openWrap.hidden = !isAdmin; };
 
   function render() {
     syncLabels();
@@ -370,6 +373,7 @@ function initAdmin(map) {
     if (user) head.append(el('span', 'adm-user', user.email || ''));
     const x = btn('\u2715', 'adm-x', () => { cancelModes(); panelOpen = false; render(); });
     x.setAttribute('aria-label', 'Close admin panel');
+    if (user) head.append(btn('Sign out', 'adm-signout', () => { cancelModes(); auth.signOut(); }));
     head.append(x);
     panel.append(head);
 
@@ -796,24 +800,25 @@ function initAdmin(map) {
     auth.onAuthStateChanged(u => {
       user = u;
       isAdmin = !!(u && ADMIN_UID && u.uid === ADMIN_UID);
+      if (!isAdmin && WANTS_ADMIN) panelOpen = true;   // ?admin opens the sign-in panel
+      if (!isAdmin && !WANTS_ADMIN) panelOpen = false;
       if (isAdmin && !suggestions) loadInbox(); else render();
     });
   }
 
-  // The Admin button only exists in the browser of the admin (open the site with ?admin once)
-  if (/[?&]admin\b/.test(location.search) || store.get('tm-admin', false)) {
-    store.set('tm-admin', true);
-    map.addControl({
-      onAdd() {
-        this.el = el('div', 'maplibregl-ctrl adm-ctrl');
-        const b = el('button', 'adm-open', isAdmin ? 'Admin' : 'Sign in');
-        openBtn = b;
-        b.type = 'button';
-        b.addEventListener('click', () => { panelOpen = !panelOpen; if (!panelOpen) cancelModes(); render(); });
-        this.el.append(b);
-        return this.el;
-      },
-      onRemove() { this.el.remove(); }
-    }, 'top-left');
-  }
+  // Nobody sees a button by default. Open the site with ?admin to get the sign-in panel.
+  // Once you are signed in as admin (Firebase remembers it), an Admin button appears for you only.
+  map.addControl({
+    onAdd() {
+      this.el = el('div', 'maplibregl-ctrl adm-ctrl');
+      const b = el('button', 'adm-open', 'Admin');
+      b.type = 'button';
+      b.addEventListener('click', () => { panelOpen = !panelOpen; if (!panelOpen) cancelModes(); render(); });
+      this.el.append(b);
+      openWrap = this.el;
+      openWrap.hidden = !isAdmin;
+      return this.el;
+    },
+    onRemove() { this.el.remove(); }
+  }, 'top-left');
 }
