@@ -36,6 +36,44 @@ const ADMIN_SIDES = [
   ['Japan', '#c9a24b']
 ];
 
+// ----------------------------------------------------------------------------
+//  Videos added from the Admin panel are stored in Firestore ('videos') and merged
+//  into PLACES (js/places.js) before the map builds its markers and the Videos list.
+//  map.js calls this once, before the map is created:
+//      if (typeof loadAdminVideos === 'function') await loadAdminVideos();
+//  It never blocks the site for more than a couple of seconds and never throws.
+// ----------------------------------------------------------------------------
+function loadAdminVideos() {
+  if (window.ADMIN_VIDEOS_PROMISE) return window.ADMIN_VIDEOS_PROMISE;
+  const work = (async () => {
+    try {
+      if (typeof firebase === 'undefined' || typeof SUGGEST_FIREBASE === 'undefined'
+          || !SUGGEST_FIREBASE.projectId || typeof PLACES === 'undefined') return;
+      const app = firebase.apps.find(a => a.name === 'suggest') || firebase.initializeApp(SUGGEST_FIREBASE, 'suggest');
+      const snap = await app.firestore().collection('videos').get();
+      const list = snap.docs.map(d => d.data()).filter(v =>
+        v && typeof v.url === 'string' && typeof v.title === 'string' &&
+        typeof v.lat === 'number' && typeof v.lng === 'number');
+      list.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+      list.forEach(v => {
+        const vid = { title: v.title, url: v.url };
+        if (v.date) vid.date = v.date;
+        if (Array.isArray(v.tags) && v.tags.length) vid.tags = v.tags;
+        if (v.author) vid.author = v.author;
+        const key = String(v.name || '').trim().toLowerCase();
+        const place = key ? PLACES.find(p => String(p.name || '').trim().toLowerCase() === key) : null;
+        if (place) place.videos.push(vid);
+        else PLACES.push({ coords: v.lat.toFixed(5) + ', ' + v.lng.toFixed(5), name: v.name || '', videos: [vid] });
+      });
+    } catch (err) {
+      console.error('Admin: could not load videos:', err);
+    }
+  })();
+  const timeout = new Promise(res => setTimeout(res, 2500));
+  window.ADMIN_VIDEOS_PROMISE = Promise.race([work, timeout]);
+  return window.ADMIN_VIDEOS_PROMISE;
+}
+
 function initAdmin(map) {
   if (typeof firebase === 'undefined' || !SUGGEST_FIREBASE.projectId) {
     console.warn('Admin: Firebase is not loaded, so admin mode is off. Check the firebase scripts in index.html.');
@@ -106,7 +144,9 @@ function initAdmin(map) {
   let mode = null;        // 'arrow' | 'event' while the map is being clicked
   let draft = null;       // arrow being drawn or edited
   let evDraft = null;     // event being created or edited
-  let evMarker = null;    // draggable marker while placing an event
+  let evMarker = null;    // draggable marker while placing an event or a video
+  let vDraft = null;      // video being added or edited
+  let videos = null;      // videos list for the Videos tab
   let showAll = false;    // admin: show arrows from every date
   let popup = null;
   const markers = new Map();
@@ -294,6 +334,8 @@ function initAdmin(map) {
       updateCount();
     } else if (mode === 'event' && evDraft) {
       setEventPos(e.lngLat.lng, e.lngLat.lat);
+    } else if (mode === 'video' && vDraft) {
+      setVideoPos(e.lngLat.lng, e.lngLat.lat);
     }
   });
 
@@ -306,6 +348,7 @@ function initAdmin(map) {
     setMode(null);
     draft = null;
     evDraft = null;
+    vDraft = null;
     if (evMarker) { evMarker.remove(); evMarker = null; }
     refreshMap();
     renderEvents();
@@ -384,17 +427,18 @@ function initAdmin(map) {
     if (!isAdmin) { panel.append(notAdminView()); return; }
 
     const tabs = el('div', 'adm-tabs');
-    [['arrows', 'Arrows'], ['events', 'Events'], ['inbox', 'Inbox' + (suggestions ? ' (' + suggestions.length + ')' : '')]].forEach(([id, label]) => {
+    [['arrows', 'Arrows'], ['events', 'Events'], ['videos', 'Videos'], ['inbox', 'Inbox' + (suggestions ? ' (' + suggestions.length + ')' : '')]].forEach(([id, label]) => {
       const b = btn(label, 'adm-tab' + (tab === id ? ' on' : ''), () => {
-        if (mode || draft || evDraft) cancelModes();
+        if (mode || draft || evDraft || vDraft) cancelModes();
         tab = id;
         if (id === 'inbox' && !suggestions) loadInbox();
+        if (id === 'videos' && !videos) loadVideos();
         render();
       });
       tabs.append(b);
     });
     const body = el('div', 'adm-body');
-    body.append(tab === 'arrows' ? arrowsView() : tab === 'events' ? eventsView() : inboxView());
+    body.append(tab === 'arrows' ? arrowsView() : tab === 'events' ? eventsView() : tab === 'videos' ? videosView() : inboxView());
     msgEl = el('div', 'adm-msg');
     panel.append(tabs, body, msgEl);
   }
@@ -650,19 +694,23 @@ function initAdmin(map) {
     placeEventMarker();
     updatePos();
   }
-  function placeEventMarker() {
-    const p = evDraft.pos;
+  function placeEventMarker() { placeMarker(evDraft); }
+  function placeMarker(d) {
+    const p = d.pos;
     if (evMarker) { evMarker.setLngLat([p.lng, p.lat]); return; }
-    const d = el('div', 'adm-ev adm-ev-draft');
-    evMarker = new maplibregl.Marker({ element: d, draggable: true }).setLngLat([p.lng, p.lat]).addTo(map);
+    const dot = el('div', 'adm-ev adm-ev-draft');
+    evMarker = new maplibregl.Marker({ element: dot, draggable: true }).setLngLat([p.lng, p.lat]).addTo(map);
     evMarker.on('dragend', () => {
+      const cur = evDraft || vDraft;
+      if (!cur) return;
       const c = evMarker.getLngLat();
-      evDraft.pos = { lng: Number(c.lng.toFixed(5)), lat: Number(c.lat.toFixed(5)) };
+      cur.pos = { lng: Number(c.lng.toFixed(5)), lat: Number(c.lat.toFixed(5)) };
       updatePos();
     });
   }
   function updatePos() {
-    if (posEl && evDraft && evDraft.pos) posEl.textContent = evDraft.pos.lat + ', ' + evDraft.pos.lng;
+    const cur = evDraft || vDraft;
+    if (posEl && cur && cur.pos) posEl.textContent = cur.pos.lat + ', ' + cur.pos.lng;
   }
 
   function eventForm() {
@@ -730,6 +778,161 @@ function initAdmin(map) {
       renderEvents();
       render();
       setMsg('Event deleted.', 'ok');
+    } catch (err) {
+      console.error('Admin: could not delete:', err);
+      setMsg('Could not delete.', 'err');
+    }
+  }
+
+  // ----- Videos tab -----
+  async function loadVideos() {
+    try {
+      const snap = await db.collection('videos').get();
+      videos = snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    } catch (err) {
+      console.error('Admin: could not load videos:', err);
+      videos = [];
+      setMsg('Could not load videos. Check firestore.rules.', 'err');
+    }
+    render();
+  }
+
+  const knownPlace = name => {
+    const key = String(name || '').trim().toLowerCase();
+    return key && typeof PLACES !== 'undefined'
+      ? PLACES.find(p => String(p.name || '').trim().toLowerCase() === key) : null;
+  };
+
+  function videosView() {
+    if (vDraft) return videoForm();
+    const v = el('div', 'adm-stack');
+    v.append(btn('New video', 'primary', () => startVideo({ title: '', url: '', name: '', from: '', until: '', tags: '', author: '', pos: null })));
+    v.append(el('p', 'adm-hint', 'Videos added here join the Videos list and the map markers after the page is refreshed. The videos already in js/places.js are not listed.'));
+    const list = el('div', 'adm-list');
+    if (!videos) list.append(el('div', 'adm-empty', 'Loading...'));
+    else if (!videos.length) list.append(el('div', 'adm-empty', 'No videos added here yet.'));
+    (videos || []).slice().sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))).forEach(vd => {
+      const item = el('div', 'adm-item');
+      const info = el('div', 'adm-item-main');
+      info.append(el('div', 'adm-item-title', vd.title || '(no title)'),
+        el('div', 'adm-item-sub', [vd.name, vd.date].filter(Boolean).join(' | ')));
+      const row = el('div', 'adm-row');
+      row.append(
+        btn('Show', '', () => map.flyTo({ center: [vd.lng, vd.lat], zoom: Math.max(map.getZoom(), 6) })),
+        btn('Edit', '', () => {
+          const parts = String(vd.date || '').split(' / ');
+          startVideo({ id: vd.id, title: vd.title || '', url: vd.url || '', name: vd.name || '',
+            from: parts[0] || '', until: parts[1] || '', tags: (vd.tags || []).join(', '), author: vd.author || '',
+            pos: { lng: vd.lng, lat: vd.lat } });
+        }),
+        btn('Delete', 'danger', () => removeVideo(vd))
+      );
+      item.append(info, row);
+      list.append(item);
+    });
+    v.append(list);
+    return v;
+  }
+
+  function startVideo(d) {
+    cancelModes();
+    tab = 'videos';
+    panelOpen = true;
+    vDraft = d;
+    setMode('video');
+    if (d.pos) placeMarker(vDraft);
+    render();
+  }
+  function setVideoPos(lng, lat) {
+    vDraft.pos = { lng: Number(lng.toFixed(5)), lat: Number(lat.toFixed(5)) };
+    placeMarker(vDraft);
+    updatePos();
+  }
+
+  function videoForm() {
+    const f = el('div', 'adm-form');
+    f.append(el('p', 'adm-hint', 'Paste the video link, then click the map to place it. Or type the name of a place that already exists (for example Warsaw) and the video is added to it.'));
+    f.append(field('Video link', input('url', vDraft.url, v => { vDraft.url = v; }, { placeholder: 'https://www.youtube.com/watch?v=...' })));
+    f.append(field('Title', input('text', vDraft.title, v => { vDraft.title = v; }, { maxLength: 150 })));
+
+    const names = typeof PLACES !== 'undefined'
+      ? Array.from(new Set(PLACES.map(p => p.name).filter(Boolean))).sort() : [];
+    const dl = el('datalist');
+    dl.id = 'adm-places';
+    names.forEach(n => { const o = el('option'); o.value = n; dl.append(o); });
+    const nameIn = input('text', vDraft.name, v => { vDraft.name = v; }, { maxLength: 60, placeholder: 'e.g. Warsaw' });
+    nameIn.setAttribute('list', 'adm-places');
+    f.append(field('Place name', nameIn), dl);
+
+    posEl = el('div', 'adm-pos', vDraft.pos ? vDraft.pos.lat + ', ' + vDraft.pos.lng : 'No location yet');
+    f.append(posEl);
+
+    const dates = el('div', 'adm-inline');
+    dates.append(
+      field('Events start (optional)', input('date', vDraft.from, v => { vDraft.from = v; })),
+      field('Events end (optional)', input('date', vDraft.until, v => { vDraft.until = v; }))
+    );
+    f.append(dates);
+    f.append(field('Tags (optional, comma separated)', input('text', vDraft.tags, v => { vDraft.tags = v; }, { placeholder: 'Eastern Front, Every day' })));
+    f.append(field('Channel name (optional)', input('text', vDraft.author, v => { vDraft.author = v; }, { maxLength: 80 })));
+
+    const actions = el('div', 'adm-row');
+    actions.append(
+      btn(vDraft.id ? 'Save changes' : 'Save video', 'primary', saveVideo),
+      btn('Cancel', '', () => { cancelModes(); render(); })
+    );
+    f.append(actions);
+    return f;
+  }
+
+  async function saveVideo() {
+    const d = vDraft;
+    const title = d.title.trim(), url = d.url.trim(), name = d.name.trim();
+    if (!isUrl(url)) return setMsg('Paste a video link that starts with http:// or https://', 'err');
+    if (!title) return setMsg('Give the video a title.', 'err');
+    let pos = d.pos;
+    if (!pos) {
+      const known = knownPlace(name);
+      const m = known && String(known.coords || '').split(',').map(x => parseFloat(x));
+      if (m && m.length === 2 && !isNaN(m[0]) && !isNaN(m[1])) pos = { lat: m[0], lng: m[1] };
+    }
+    if (!pos) return setMsg('Click the map to place the video, or type the name of an existing place.', 'err');
+    if (d.from && d.until && d.from > d.until) return setMsg('"Events start" must not be after "Events end".', 'err');
+    const date = d.from && d.until ? d.from + ' / ' + d.until : (d.from || d.until || '');
+    const tags = d.tags.split(',').map(t => t.trim()).filter(Boolean).slice(0, 8);
+    const data = { title: title.slice(0, 150), url, name: name.slice(0, 60), lat: pos.lat, lng: pos.lng,
+      date, tags, author: d.author.trim().slice(0, 80), updated: stamp() };
+    setMsg('Saving...');
+    try {
+      let id = d.id;
+      if (id) {
+        await db.collection('videos').doc(id).set(data, { merge: true });
+      } else {
+        data.created = stamp();
+        id = (await db.collection('videos').add(data)).id;
+      }
+      const local = Object.assign({}, data, { id });
+      delete local.updated;
+      delete local.created;
+      videos = videos || [];
+      const i = videos.findIndex(x => x.id === id);
+      if (i >= 0) videos[i] = local; else videos.push(local);
+      cancelModes();
+      render();
+      setMsg('Saved. Refresh the page to see it in the Videos list and on the map.', 'ok');
+    } catch (err) {
+      console.error('Admin: could not save the video:', err);
+      setMsg('Could not save. Are you signed in as admin, and are the rules published?', 'err');
+    }
+  }
+
+  async function removeVideo(vd) {
+    if (!confirm('Delete the video "' + (vd.title || '') + '"?')) return;
+    try {
+      await db.collection('videos').doc(vd.id).delete();
+      videos = (videos || []).filter(x => x.id !== vd.id);
+      render();
+      setMsg('Deleted. Refresh the page to remove it from the Videos list.', 'ok');
     } catch (err) {
       console.error('Admin: could not delete:', err);
       setMsg('Could not delete.', 'err');

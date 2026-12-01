@@ -58,6 +58,7 @@ async function setBasemap(id) {
 
 // --- Init ------------------------------------------------------------------
 (async function init() {
+  if (typeof loadAdminVideos === 'function') await loadAdminVideos();
   let style;
   try {
     style = await resolveStyle(current);
