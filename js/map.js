@@ -138,6 +138,7 @@ async function setBasemap(id) {
   initMyVideos(map);
   initTools(map);      // Measure + Share link, js/tools.js
   initSuggest(map);    // Suggest button, js/suggest.js
+  initAdmin(map);      // Admin mode, js/admin.js
 
   map.on('style.load', () => styleReadyHandlers.forEach(fn => fn()));
   map.on('error', e => {
