@@ -1,0 +1,819 @@
+// ============================================================================
+//  ADMIN MODE  (edit the map from the website itself, no code needed)
+//
+//  What it does
+//    - Everybody sees the arrows and events you add (stored in Firestore).
+//    - You sign in with Google and get an Admin panel with three tabs:
+//        Arrows : draw troop / movement arrows by clicking on the map
+//        Events : add events by clicking on the map (title, date, text, image, video)
+//        Inbox  : visitor suggestions waiting for approval (Approve / Reject / Make event)
+//    - Only your account can change anything. This is enforced by firestore.rules,
+//      not by this file, so visitors cannot write even if they open the console.
+//
+//  Setup (once)
+//    1. Firebase console > Authentication > Sign-in method > enable Google.
+//    2. Authentication > Settings > Authorized domains: add your site domain
+//       (for example traditionalmapping.github.io).
+//    3. Open your site with  ?admin  at the end of the address, click Admin,
+//       sign in. The first time it shows your UID: paste it into ADMIN_UID below
+//       AND into firestore.rules (function isAdmin), then publish the rules.
+//    4. From then on, the Admin button appears in your browser whenever you
+//       have opened the site with ?admin once. Visitors never see it.
+//
+//  Timeline hook
+//    Arrows only show on the dates you set. To make them follow the timeline /
+//    year buttons, call   tmSetViewDate('1941-06-22')   whenever the date
+//    changes (or dispatch a 'tm:date' event with the date as detail).
+//    Until that is wired, all arrows are shown.
+// ============================================================================
+const ADMIN_UID = '';
+
+const ADMIN_SIDES = [
+  ['Germany', '#8b8f98'],
+  ['USSR', '#d64541'],
+  ['Western Allies', '#3b82c4'],
+  ['Italy', '#3f9b5f'],
+  ['Japan', '#c9a24b']
+];
+
+function initAdmin(map) {
+  if (typeof firebase === 'undefined' || !SUGGEST_FIREBASE.projectId) return;
+
+  let db, auth;
+  try {
+    const app = firebase.apps.find(a => a.name === 'suggest') || firebase.initializeApp(SUGGEST_FIREBASE, 'suggest');
+    db = app.firestore();
+    auth = typeof app.auth === 'function' ? app.auth() : null;
+  } catch (err) {
+    console.error('Admin: Firebase failed to start:', err);
+    return;
+  }
+
+  // ----- helpers -----
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  };
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  };
+  const btn = (text, cls, onClick) => {
+    const b = el('button', 'adm-btn' + (cls ? ' ' + cls : ''), text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  };
+  const input = (type, value, onInput, attrs) => {
+    const i = el('input', 'adm-input');
+    i.type = type;
+    i.value = value == null ? '' : value;
+    if (attrs) Object.assign(i, attrs);
+    i.addEventListener('input', () => onInput(i.value));
+    return i;
+  };
+  const area = (value, onInput, attrs) => {
+    const a = el('textarea', 'adm-input adm-area');
+    a.value = value || '';
+    a.rows = 4;
+    if (attrs) Object.assign(a, attrs);
+    a.addEventListener('input', () => onInput(a.value));
+    return a;
+  };
+  const field = (label, control) => {
+    const w = el('label', 'adm-field');
+    w.append(el('span', 'adm-label', label), control);
+    return w;
+  };
+  const isUrl = s => /^https?:\/\/\S+$/i.test(s);
+  const stamp = () => firebase.firestore.FieldValue.serverTimestamp();
+
+  // ----- state -----
+  let arrows = [];
+  let events = [];
+  let suggestions = null;
+  let user = null;
+  let isAdmin = false;
+  let panelOpen = false;
+  let tab = 'arrows';
+  let mode = null;        // 'arrow' | 'event' while the map is being clicked
+  let draft = null;       // arrow being drawn or edited
+  let evDraft = null;     // event being created or edited
+  let evMarker = null;    // draggable marker while placing an event
+  let showAll = false;    // admin: show arrows from every date
+  let popup = null;
+  const markers = new Map();
+
+  // ============================================================================
+  //  MAP LAYERS
+  // ============================================================================
+  const LINE_LAYERS = ['tm-arrows-casing', 'tm-arrows-solid', 'tm-arrows-dash', 'tm-arrows-hit'];
+  const ALL_LAYERS = LINE_LAYERS.concat('tm-arrows-head');
+
+  const bearing = (a, b) => {
+    const r = Math.PI / 180;
+    const dl = (b[0] - a[0]) * r;
+    const y = Math.sin(dl) * Math.cos(b[1] * r);
+    const x = Math.cos(a[1] * r) * Math.sin(b[1] * r) - Math.sin(a[1] * r) * Math.cos(b[1] * r) * Math.cos(dl);
+    return (Math.atan2(y, x) / r + 360) % 360;
+  };
+  const visibleArrows = () => arrows.filter(a =>
+    a.coords && a.coords.length > 1 && !(mode === 'arrow' && draft && draft.id === a.id));
+
+  const arrowCollection = () => ({
+    type: 'FeatureCollection',
+    features: visibleArrows().map(a => ({
+      type: 'Feature',
+      properties: {
+        id: a.id, color: a.color || '#d64541', width: a.width || 4, dash: a.dash ? 1 : 0,
+        start: a.start || '0000-00-00', end: a.end || '9999-99-99'
+      },
+      geometry: { type: 'LineString', coordinates: a.coords.map(c => [c.lng, c.lat]) }
+    }))
+  });
+  const headCollection = () => ({
+    type: 'FeatureCollection',
+    features: visibleArrows().map(a => {
+      const n = a.coords.length;
+      const last = [a.coords[n - 1].lng, a.coords[n - 1].lat];
+      const prev = [a.coords[n - 2].lng, a.coords[n - 2].lat];
+      return {
+        type: 'Feature',
+        properties: {
+          id: a.id, color: a.color || '#d64541', bearing: bearing(prev, last),
+          start: a.start || '0000-00-00', end: a.end || '9999-99-99'
+        },
+        geometry: { type: 'Point', coordinates: last }
+      };
+    })
+  });
+  const draftCollection = () => {
+    const c = mode === 'arrow' && draft ? draft.coords : [];
+    const feats = c.map(p => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: p } }));
+    if (c.length > 1) {
+      feats.push({ type: 'Feature', properties: { color: draft.color }, geometry: { type: 'LineString', coordinates: c } });
+    }
+    return { type: 'FeatureCollection', features: feats };
+  };
+
+  function ensureLayers() {
+    if (!map.hasImage('tm-arrowhead')) {
+      const s = 64;
+      const c = document.createElement('canvas');
+      c.width = c.height = s;
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff';
+      g.beginPath();
+      g.moveTo(s / 2, 4);
+      g.lineTo(s - 8, s - 6);
+      g.lineTo(s / 2, s - 20);
+      g.lineTo(8, s - 6);
+      g.closePath();
+      g.fill();
+      map.addImage('tm-arrowhead', g.getImageData(0, 0, s, s), { sdf: true });
+    }
+    if (map.getSource('tm-arrows')) return;
+    map.addSource('tm-arrows', { type: 'geojson', data: arrowCollection() });
+    map.addSource('tm-arrow-heads', { type: 'geojson', data: headCollection() });
+    map.addSource('tm-arrow-draft', { type: 'geojson', data: draftCollection() });
+
+    const round = { 'line-cap': 'round', 'line-join': 'round' };
+    map.addLayer({ id: 'tm-arrows-casing', type: 'line', source: 'tm-arrows', layout: round,
+      paint: { 'line-color': '#000', 'line-opacity': 0.45, 'line-width': ['+', ['get', 'width'], 3] } });
+    map.addLayer({ id: 'tm-arrows-solid', type: 'line', source: 'tm-arrows', layout: round,
+      paint: { 'line-color': ['get', 'color'], 'line-width': ['get', 'width'] } });
+    map.addLayer({ id: 'tm-arrows-dash', type: 'line', source: 'tm-arrows', layout: { 'line-join': 'round' },
+      paint: { 'line-color': ['get', 'color'], 'line-width': ['get', 'width'], 'line-dasharray': [2, 1.5] } });
+    map.addLayer({ id: 'tm-arrows-hit', type: 'line', source: 'tm-arrows', layout: round,
+      paint: { 'line-color': '#000', 'line-opacity': 0, 'line-width': 18 } });
+    map.addLayer({ id: 'tm-arrows-head', type: 'symbol', source: 'tm-arrow-heads',
+      layout: {
+        'icon-image': 'tm-arrowhead', 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map',
+        'icon-allow-overlap': true, 'icon-ignore-placement': true,
+        'icon-size': ['interpolate', ['linear'], ['zoom'], 2, 0.2, 8, 0.38, 12, 0.5]
+      },
+      paint: { 'icon-color': ['get', 'color'], 'icon-halo-color': 'rgba(0,0,0,0.6)', 'icon-halo-width': 1 } });
+    map.addLayer({ id: 'tm-draft-line', type: 'line', source: 'tm-arrow-draft',
+      filter: ['==', ['geometry-type'], 'LineString'], layout: round,
+      paint: { 'line-color': ['coalesce', ['get', 'color'], '#c9a24b'], 'line-width': 4, 'line-dasharray': [1, 1.5] } });
+    map.addLayer({ id: 'tm-draft-pts', type: 'circle', source: 'tm-arrow-draft',
+      filter: ['==', ['geometry-type'], 'Point'],
+      paint: { 'circle-radius': 5, 'circle-color': '#fff', 'circle-stroke-color': '#c9a24b', 'circle-stroke-width': 2 } });
+    applyFilter();
+  }
+
+  function applyFilter() {
+    if (!map.getLayer('tm-arrows-solid')) return;
+    const d = window.TM_VIEW_DATE;
+    const f = (showAll || !d) ? null : ['all', ['<=', ['get', 'start'], d], ['>=', ['get', 'end'], d]];
+    const dashCond = n => { const c = ['==', ['get', 'dash'], n]; return f ? ['all', f, c] : c; };
+    map.setFilter('tm-arrows-solid', dashCond(0));
+    map.setFilter('tm-arrows-dash', dashCond(1));
+    ['tm-arrows-casing', 'tm-arrows-hit', 'tm-arrows-head'].forEach(id => map.setFilter(id, f));
+  }
+  window.tmSetViewDate = d => { window.TM_VIEW_DATE = d || null; applyFilter(); };
+  document.addEventListener('tm:date', e => window.tmSetViewDate(e.detail));
+
+  function refreshMap() {
+    const set = (id, data) => { const s = map.getSource(id); if (s) s.setData(data); };
+    set('tm-arrows', arrowCollection());
+    set('tm-arrow-heads', headCollection());
+    set('tm-arrow-draft', draftCollection());
+  }
+
+  // ----- event markers (admin-added events) -----
+  function renderEvents() {
+    markers.forEach(m => m.remove());
+    markers.clear();
+    events.forEach(ev => {
+      if (typeof ev.lng !== 'number' || typeof ev.lat !== 'number') return;
+      if (evDraft && evDraft.id === ev.id) return; // being edited: the draggable marker stands in
+      const d = el('div', 'adm-ev');
+      d.title = ev.title || '';
+      d.addEventListener('click', e => { e.stopPropagation(); openPopup('event', ev, [ev.lng, ev.lat]); });
+      markers.set(ev.id, new maplibregl.Marker({ element: d }).setLngLat([ev.lng, ev.lat]).addTo(map));
+    });
+  }
+
+  // ----- popups (public view; admins also get Edit / Delete) -----
+  function openPopup(kind, item, lngLat) {
+    if (popup) popup.remove();
+    const box = el('div', 'adm-pop');
+    box.append(el('div', 'adm-pop-title', kind === 'event' ? item.title : item.label));
+    const when = kind === 'event' ? item.date : (item.start && item.end ? (item.start === item.end ? item.start : item.start + ' to ' + item.end) : '');
+    if (when) box.append(el('div', 'adm-pop-date', when));
+    if (item.desc) box.append(el('div', 'adm-pop-text', item.desc));
+    if (kind === 'event') {
+      if (item.image && isUrl(item.image)) {
+        const img = el('img', 'adm-pop-img');
+        img.src = item.image;
+        img.alt = item.title || '';
+        img.loading = 'lazy';
+        box.append(img);
+      }
+      if (item.video && isUrl(item.video)) {
+        const a = el('a', 'adm-pop-link', 'Watch video');
+        a.href = item.video;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        box.append(a);
+      }
+    }
+    if (isAdmin) {
+      const row = el('div', 'adm-row');
+      row.append(
+        btn('Edit', '', () => { popup.remove(); kind === 'event' ? editEvent(item) : editArrow(item); }),
+        btn('Delete', 'danger', () => { popup.remove(); kind === 'event' ? removeEvent(item) : removeArrow(item); })
+      );
+      box.append(row);
+    }
+    popup = new maplibregl.Popup({ maxWidth: '300px', className: 'adm-popup' }).setLngLat(lngLat).setDOMContent(box).addTo(map);
+  }
+
+  map.on('click', 'tm-arrows-hit', e => {
+    if (mode) return;
+    const f = e.features && e.features[0];
+    const a = f && arrows.find(x => x.id === f.properties.id);
+    if (a) openPopup('arrow', a, e.lngLat);
+  });
+  map.on('mouseenter', 'tm-arrows-hit', () => { if (!mode) map.getCanvas().style.cursor = 'pointer'; });
+  map.on('mouseleave', 'tm-arrows-hit', () => { if (!mode) map.getCanvas().style.cursor = ''; });
+
+  // clicks on the map while drawing / placing
+  map.on('click', e => {
+    if (mode === 'arrow' && draft) {
+      draft.coords.push([Number(e.lngLat.lng.toFixed(5)), Number(e.lngLat.lat.toFixed(5))]);
+      refreshMap();
+      updateCount();
+    } else if (mode === 'event' && evDraft) {
+      setEventPos(e.lngLat.lng, e.lngLat.lat);
+    }
+  });
+
+  function setMode(m) {
+    mode = m;
+    map.getCanvas().style.cursor = m ? 'crosshair' : '';
+    if (m) map.doubleClickZoom.disable(); else map.doubleClickZoom.enable();
+  }
+  function cancelModes() {
+    setMode(null);
+    draft = null;
+    evDraft = null;
+    if (evMarker) { evMarker.remove(); evMarker = null; }
+    refreshMap();
+    renderEvents();
+  }
+
+  // ============================================================================
+  //  DATA
+  // ============================================================================
+  async function loadContent() {
+    try {
+      const [a, e] = await Promise.all([db.collection('arrows').get(), db.collection('events').get()]);
+      arrows = a.docs.map(d => Object.assign({ id: d.id }, d.data()));
+      events = e.docs.map(d => Object.assign({ id: d.id }, d.data()));
+      refreshMap();
+      renderEvents();
+      render();
+    } catch (err) {
+      console.error('Admin: could not load arrows/events:', err);
+    }
+  }
+
+  async function loadInbox() {
+    try {
+      const snap = await db.collection('suggestions').where('status', '==', 'new').limit(100).get();
+      suggestions = snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    } catch (err) {
+      console.error('Admin: could not load the inbox:', err);
+      suggestions = [];
+      setMsg('Could not load the inbox. Check firestore.rules.', 'err');
+    }
+    render();
+  }
+
+  // ============================================================================
+  //  PANEL
+  // ============================================================================
+  const panel = el('div', 'adm-panel');
+  panel.hidden = true;
+  document.body.append(panel);
+  let msgEl = null;
+  function setMsg(text, kind) {
+    if (!msgEl) return;
+    msgEl.textContent = text || '';
+    msgEl.className = 'adm-msg' + (kind ? ' ' + kind : '');
+  }
+  let countEl = null;
+  function updateCount() {
+    if (countEl && draft) {
+      const n = draft.coords.length;
+      countEl.textContent = n + (n === 1 ? ' point' : ' points') + (n < 2 ? ' (need at least 2)' : '');
+    }
+  }
+
+  let openBtn = null;
+  const syncLabels = () => { if (openBtn) openBtn.textContent = isAdmin ? 'Admin' : 'Sign in'; };
+
+  function render() {
+    syncLabels();
+    panel.replaceChildren();
+    panel.hidden = !panelOpen;
+    msgEl = null;
+    countEl = null;
+    if (!panelOpen) return;
+
+    const head = el('div', 'adm-head');
+    head.append(el('strong', 'adm-title', isAdmin ? 'Admin' : 'Sign in'));
+    if (user) head.append(el('span', 'adm-user', user.email || ''));
+    const x = btn('\u2715', 'adm-x', () => { cancelModes(); panelOpen = false; render(); });
+    x.setAttribute('aria-label', 'Close admin panel');
+    head.append(x);
+    panel.append(head);
+
+    if (!user) { panel.append(signInView()); return; }
+    if (!isAdmin) { panel.append(notAdminView()); return; }
+
+    const tabs = el('div', 'adm-tabs');
+    [['arrows', 'Arrows'], ['events', 'Events'], ['inbox', 'Inbox' + (suggestions ? ' (' + suggestions.length + ')' : '')]].forEach(([id, label]) => {
+      const b = btn(label, 'adm-tab' + (tab === id ? ' on' : ''), () => {
+        if (mode || draft || evDraft) cancelModes();
+        tab = id;
+        if (id === 'inbox' && !suggestions) loadInbox();
+        render();
+      });
+      tabs.append(b);
+    });
+    const body = el('div', 'adm-body');
+    body.append(tab === 'arrows' ? arrowsView() : tab === 'events' ? eventsView() : inboxView());
+    msgEl = el('div', 'adm-msg');
+    panel.append(tabs, body, msgEl);
+  }
+
+  function signInView() {
+    const v = el('div', 'adm-body');
+    v.append(el('p', 'adm-hint', 'Sign in to add arrows and events, and to review suggestions.'));
+    const m = el('div', 'adm-msg');
+    v.append(btn('Sign in', 'primary', async () => {
+      if (!auth) { m.textContent = 'Add the firebase-auth-compat script to index.html first.'; m.className = 'adm-msg err'; return; }
+      try {
+        await auth.signInWithPopup(new firebase.auth.GoogleAuthProvider());
+      } catch (err) {
+        console.error('Admin: sign-in failed:', err);
+        m.textContent = 'Sign-in failed: ' + (err.code || err.message);
+        m.className = 'adm-msg err';
+      }
+    }), m);
+    return v;
+  }
+
+  function notAdminView() {
+    const v = el('div', 'adm-body');
+    if (!ADMIN_UID) {
+      v.append(el('p', 'adm-hint', 'You are signed in. Copy this UID into ADMIN_UID in js/admin.js and into isAdmin() in firestore.rules, then publish the rules and reload.'));
+      const uid = el('input', 'adm-input adm-uid');
+      uid.readOnly = true;
+      uid.value = user.uid;
+      uid.addEventListener('focus', () => uid.select());
+      v.append(uid);
+    } else {
+      v.append(el('p', 'adm-hint', 'This account is not the admin account.'));
+    }
+    v.append(btn('Sign out', '', () => auth.signOut()));
+    return v;
+  }
+
+  // ----- Arrows tab -----
+  function arrowsView() {
+    if (draft) return arrowForm();
+    const v = el('div', 'adm-stack');
+    v.append(btn('New arrow', 'primary', () => {
+      draft = { label: '', desc: '', color: ADMIN_SIDES[0][1], width: 4, dash: false,
+        start: window.TM_VIEW_DATE || '', end: window.TM_VIEW_DATE || '', coords: [] };
+      setMode('arrow');
+      render();
+    }));
+    const chk = el('label', 'adm-check');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.checked = showAll;
+    cb.addEventListener('change', () => { showAll = cb.checked; applyFilter(); });
+    chk.append(cb, el('span', null, 'Show arrows from all dates'));
+    v.append(chk);
+    const list = el('div', 'adm-list');
+    if (!arrows.length) list.append(el('div', 'adm-empty', 'No arrows yet. Click New arrow, then click points on the map.'));
+    arrows.slice().sort((a, b) => (a.start || '').localeCompare(b.start || '')).forEach(a => {
+      const item = el('div', 'adm-item');
+      const sw = el('span', 'adm-dot');
+      sw.style.background = a.color || '#d64541';
+      const info = el('div', 'adm-item-main');
+      info.append(el('div', 'adm-item-title', a.label || '(no label)'),
+        el('div', 'adm-item-sub', (a.start || '?') + ' to ' + (a.end || '?')));
+      const row = el('div', 'adm-row');
+      row.append(
+        btn('Show', '', () => {
+          const b = new maplibregl.LngLatBounds();
+          (a.coords || []).forEach(c => b.extend([c.lng, c.lat]));
+          if (!b.isEmpty()) map.fitBounds(b, { padding: 80, maxZoom: 8 });
+        }),
+        btn('Edit', '', () => editArrow(a)),
+        btn('Delete', 'danger', () => removeArrow(a))
+      );
+      item.append(sw, info, row);
+      list.append(item);
+    });
+    v.append(list);
+    return v;
+  }
+
+  function editArrow(a) {
+    cancelModes();
+    tab = 'arrows';
+    panelOpen = true;
+    draft = { id: a.id, label: a.label || '', desc: a.desc || '', color: a.color || ADMIN_SIDES[0][1],
+      width: a.width || 4, dash: !!a.dash, start: a.start || '', end: a.end || '',
+      coords: (a.coords || []).map(c => [c.lng, c.lat]) };
+    setMode('arrow');
+    refreshMap();
+    render();
+  }
+
+  function arrowForm() {
+    const f = el('div', 'adm-form');
+    f.append(el('p', 'adm-hint', 'Click the map to add points. The last point gets the arrowhead.'));
+    f.append(field('Label', input('text', draft.label, v => { draft.label = v; }, { maxLength: 80, placeholder: 'e.g. Army Group Centre advances on Moscow' })));
+
+    const sw = el('div', 'adm-swatches');
+    const colorIn = input('color', draft.color, v => {
+      draft.color = v;
+      sw.querySelectorAll('.adm-swatch').forEach(s => s.classList.remove('on'));
+      refreshMap();
+    });
+    colorIn.className = 'adm-color';
+    ADMIN_SIDES.forEach(([name, c]) => {
+      const b = el('button', 'adm-swatch' + (draft.color === c ? ' on' : ''));
+      b.type = 'button';
+      b.style.background = c;
+      b.title = name;
+      b.setAttribute('aria-label', name);
+      b.addEventListener('click', () => {
+        draft.color = c;
+        colorIn.value = c;
+        sw.querySelectorAll('.adm-swatch').forEach(s => s.classList.toggle('on', s === b));
+        refreshMap();
+      });
+      sw.append(b);
+    });
+    sw.append(colorIn);
+    f.append(field('Colour', sw));
+
+    const style = el('div', 'adm-inline');
+    style.append(field('Thickness', input('range', draft.width, v => { draft.width = Number(v); }, { min: 2, max: 9, step: 1 })));
+    const dashLbl = el('label', 'adm-check');
+    const dashCb = el('input');
+    dashCb.type = 'checkbox';
+    dashCb.checked = draft.dash;
+    dashCb.addEventListener('change', () => { draft.dash = dashCb.checked; });
+    dashLbl.append(dashCb, el('span', null, 'Dashed (planned / retreat)'));
+    style.append(dashLbl);
+    f.append(style);
+
+    const dates = el('div', 'adm-inline');
+    dates.append(
+      field('Visible from', input('date', draft.start, v => { draft.start = v; })),
+      field('Visible until', input('date', draft.end, v => { draft.end = v; }))
+    );
+    f.append(dates);
+    f.append(field('Description (optional)', area(draft.desc, v => { draft.desc = v; }, { maxLength: 600 })));
+
+    countEl = el('div', 'adm-count');
+    updateCount();
+    f.append(countEl);
+    const pathRow = el('div', 'adm-row');
+    pathRow.append(
+      btn('Undo point', '', () => { draft.coords.pop(); refreshMap(); updateCount(); }),
+      btn('Clear path', '', () => { draft.coords = []; refreshMap(); updateCount(); })
+    );
+    f.append(pathRow);
+
+    const actions = el('div', 'adm-row');
+    actions.append(
+      btn(draft.id ? 'Save changes' : 'Save arrow', 'primary', saveArrow),
+      btn('Cancel', '', () => { cancelModes(); render(); })
+    );
+    f.append(actions);
+    return f;
+  }
+
+  async function saveArrow() {
+    const label = draft.label.trim();
+    if (!label) return setMsg('Give the arrow a label.', 'err');
+    if (draft.coords.length < 2) return setMsg('Click at least 2 points on the map.', 'err');
+    if (!draft.start || !draft.end) return setMsg('Set the dates it is visible from and until.', 'err');
+    if (draft.start > draft.end) return setMsg('"Visible from" must not be after "Visible until".', 'err');
+    const data = {
+      label: label.slice(0, 80), desc: draft.desc.trim().slice(0, 600), color: draft.color,
+      width: draft.width, dash: draft.dash, start: draft.start, end: draft.end,
+      coords: draft.coords.map(c => ({ lng: c[0], lat: c[1] })), // Firestore cannot store arrays of arrays
+      updated: stamp()
+    };
+    setMsg('Saving...');
+    try {
+      let id = draft.id;
+      if (id) {
+        await db.collection('arrows').doc(id).set(data, { merge: true });
+      } else {
+        data.created = stamp();
+        id = (await db.collection('arrows').add(data)).id;
+      }
+      const local = Object.assign({}, data, { id });
+      delete local.updated;
+      delete local.created;
+      const i = arrows.findIndex(a => a.id === id);
+      if (i >= 0) arrows[i] = local; else arrows.push(local);
+      cancelModes();
+      render();
+      setMsg('Arrow saved.', 'ok');
+    } catch (err) {
+      console.error('Admin: could not save the arrow:', err);
+      setMsg('Could not save. Are you signed in as admin, and are the rules published?', 'err');
+    }
+  }
+
+  async function removeArrow(a) {
+    if (!confirm('Delete the arrow "' + (a.label || '') + '"?')) return;
+    try {
+      await db.collection('arrows').doc(a.id).delete();
+      arrows = arrows.filter(x => x.id !== a.id);
+      refreshMap();
+      render();
+      setMsg('Arrow deleted.', 'ok');
+    } catch (err) {
+      console.error('Admin: could not delete:', err);
+      setMsg('Could not delete.', 'err');
+    }
+  }
+
+  // ----- Events tab -----
+  function eventsView() {
+    if (evDraft) return eventForm();
+    const v = el('div', 'adm-stack');
+    v.append(btn('New event', 'primary', () => {
+      startEvent({ title: '', date: window.TM_VIEW_DATE || '', desc: '', image: '', video: '', pos: null });
+    }));
+    const list = el('div', 'adm-list');
+    if (!events.length) list.append(el('div', 'adm-empty', 'No events added here yet. Events from js/events.js are not listed.'));
+    events.slice().sort((a, b) => (a.date || '').localeCompare(b.date || '')).forEach(ev => {
+      const item = el('div', 'adm-item');
+      const info = el('div', 'adm-item-main');
+      info.append(el('div', 'adm-item-title', ev.title || '(no title)'), el('div', 'adm-item-sub', ev.date || ''));
+      const row = el('div', 'adm-row');
+      row.append(
+        btn('Show', '', () => { map.flyTo({ center: [ev.lng, ev.lat], zoom: Math.max(map.getZoom(), 6) }); }),
+        btn('Edit', '', () => editEvent(ev)),
+        btn('Delete', 'danger', () => removeEvent(ev))
+      );
+      item.append(info, row);
+      list.append(item);
+    });
+    v.append(list);
+    return v;
+  }
+
+  function startEvent(d) {
+    cancelModes();
+    tab = 'events';
+    panelOpen = true;
+    evDraft = d;
+    setMode('event');
+    if (d.pos) placeEventMarker();
+    renderEvents();
+    render();
+  }
+  function editEvent(ev) {
+    startEvent({ id: ev.id, title: ev.title || '', date: ev.date || '', desc: ev.desc || '',
+      image: ev.image || '', video: ev.video || '', pos: { lng: ev.lng, lat: ev.lat } });
+  }
+
+  let posEl = null;
+  function setEventPos(lng, lat) {
+    evDraft.pos = { lng: Number(lng.toFixed(5)), lat: Number(lat.toFixed(5)) };
+    placeEventMarker();
+    updatePos();
+  }
+  function placeEventMarker() {
+    const p = evDraft.pos;
+    if (evMarker) { evMarker.setLngLat([p.lng, p.lat]); return; }
+    const d = el('div', 'adm-ev adm-ev-draft');
+    evMarker = new maplibregl.Marker({ element: d, draggable: true }).setLngLat([p.lng, p.lat]).addTo(map);
+    evMarker.on('dragend', () => {
+      const c = evMarker.getLngLat();
+      evDraft.pos = { lng: Number(c.lng.toFixed(5)), lat: Number(c.lat.toFixed(5)) };
+      updatePos();
+    });
+  }
+  function updatePos() {
+    if (posEl && evDraft && evDraft.pos) posEl.textContent = evDraft.pos.lat + ', ' + evDraft.pos.lng;
+  }
+
+  function eventForm() {
+    const f = el('div', 'adm-form');
+    f.append(el('p', 'adm-hint', 'Click the map to place the event. Drag the marker to fine-tune.'));
+    posEl = el('div', 'adm-pos', evDraft.pos ? evDraft.pos.lat + ', ' + evDraft.pos.lng : 'No location yet');
+    f.append(posEl);
+    f.append(field('Title', input('text', evDraft.title, v => { evDraft.title = v; }, { maxLength: 100 })));
+    f.append(field('Date', input('date', evDraft.date, v => { evDraft.date = v; })));
+    f.append(field('Description', area(evDraft.desc, v => { evDraft.desc = v; }, { maxLength: 800 })));
+    f.append(field('Image link (optional)', input('url', evDraft.image, v => { evDraft.image = v; }, { placeholder: 'https://...' })));
+    f.append(field('Video link (optional)', input('url', evDraft.video, v => { evDraft.video = v; }, { placeholder: 'https://...' })));
+    const actions = el('div', 'adm-row');
+    actions.append(
+      btn(evDraft.id ? 'Save changes' : 'Save event', 'primary', saveEvent),
+      btn('Cancel', '', () => { cancelModes(); render(); })
+    );
+    f.append(actions);
+    return f;
+  }
+
+  async function saveEvent() {
+    const d = evDraft;
+    const title = d.title.trim();
+    if (!title) return setMsg('Give the event a title.', 'err');
+    if (!d.date) return setMsg('Choose a date.', 'err');
+    if (!d.pos) return setMsg('Click the map to place the event.', 'err');
+    const image = d.image.trim(), video = d.video.trim();
+    if (image && !isUrl(image)) return setMsg('The image link must start with http:// or https://', 'err');
+    if (video && !isUrl(video)) return setMsg('The video link must start with http:// or https://', 'err');
+    const data = { title: title.slice(0, 100), date: d.date, desc: d.desc.trim().slice(0, 800),
+      image, video, lat: d.pos.lat, lng: d.pos.lng, updated: stamp() };
+    setMsg('Saving...');
+    try {
+      let id = d.id;
+      if (id) {
+        await db.collection('events').doc(id).set(data, { merge: true });
+      } else {
+        data.created = stamp();
+        id = (await db.collection('events').add(data)).id;
+      }
+      const local = Object.assign({}, data, { id });
+      delete local.updated;
+      delete local.created;
+      const i = events.findIndex(e => e.id === id);
+      if (i >= 0) events[i] = local; else events.push(local);
+      if (d.fromSuggestion) {
+        try { await db.collection('suggestions').doc(d.fromSuggestion).update({ status: 'done' }); } catch (e) { console.error(e); }
+        suggestions = (suggestions || []).filter(s => s.id !== d.fromSuggestion);
+      }
+      cancelModes();
+      render();
+      setMsg('Event saved.', 'ok');
+    } catch (err) {
+      console.error('Admin: could not save the event:', err);
+      setMsg('Could not save. Are you signed in as admin, and are the rules published?', 'err');
+    }
+  }
+
+  async function removeEvent(ev) {
+    if (!confirm('Delete the event "' + (ev.title || '') + '"?')) return;
+    try {
+      await db.collection('events').doc(ev.id).delete();
+      events = events.filter(x => x.id !== ev.id);
+      renderEvents();
+      render();
+      setMsg('Event deleted.', 'ok');
+    } catch (err) {
+      console.error('Admin: could not delete:', err);
+      setMsg('Could not delete.', 'err');
+    }
+  }
+
+  // ----- Inbox tab -----
+  function inboxView() {
+    const v = el('div', 'adm-stack');
+    v.append(btn('Refresh', '', () => { suggestions = null; render(); loadInbox(); }));
+    const list = el('div', 'adm-list');
+    if (!suggestions) {
+      list.append(el('div', 'adm-empty', 'Loading...'));
+    } else if (!suggestions.length) {
+      list.append(el('div', 'adm-empty', 'Nothing waiting. New suggestions show up here.'));
+    }
+    (suggestions || []).forEach(s => {
+      const item = el('div', 'adm-item adm-sug');
+      const info = el('div', 'adm-item-main');
+      info.append(el('div', 'adm-item-sub', (s.category || 'Idea') + (s.name ? ' from ' + s.name : '')), el('div', 'adm-sug-text', s.text || ''));
+      const hasPin = typeof s.lat === 'number' && typeof s.lng === 'number';
+      const row = el('div', 'adm-row');
+      const setStatus = async (status, extra) => {
+        try {
+          await db.collection('suggestions').doc(s.id).update(Object.assign({ status }, extra || {}));
+          suggestions = suggestions.filter(x => x.id !== s.id);
+          render();
+          setMsg(status === 'open' ? 'Approved. It now shows on the Board.' : 'Rejected.', 'ok');
+        } catch (err) {
+          console.error('Admin: could not update the suggestion:', err);
+          setMsg('Could not update it.', 'err');
+        }
+      };
+      if (hasPin) row.append(btn('Show', '', () => map.flyTo({ center: [s.lng, s.lat], zoom: Math.max(map.getZoom(), 6) })));
+      row.append(btn('Approve', 'primary', () => setStatus('open')));
+      if ((s.category || '') === 'Event') {
+        row.append(btn('Make event', '', () => {
+          startEvent({ title: '', date: '', desc: s.text || '', image: '', video: '', pos: hasPin ? { lng: s.lng, lat: s.lat } : null, fromSuggestion: s.id });
+          if (hasPin) map.flyTo({ center: [s.lng, s.lat], zoom: Math.max(map.getZoom(), 6) });
+        }));
+      }
+      row.append(
+        btn('Reject', 'danger', () => {
+          const why = prompt('Reason shown on the Board (optional):');
+          if (why === null) return;
+          setStatus('rejected', why.trim() ? { reason: why.trim().slice(0, 200) } : {});
+        }),
+        btn('Delete', 'danger', async () => {
+          if (!confirm('Delete this suggestion for good?')) return;
+          try {
+            await db.collection('suggestions').doc(s.id).delete();
+            suggestions = suggestions.filter(x => x.id !== s.id);
+            render();
+          } catch (err) { console.error(err); setMsg('Could not delete it.', 'err'); }
+        })
+      );
+      item.append(info, row);
+      list.append(item);
+    });
+    v.append(list);
+    return v;
+  }
+
+  // ============================================================================
+  //  START
+  // ============================================================================
+  onStyleReady(ensureLayers);
+  loadContent();
+
+  if (auth) {
+    auth.onAuthStateChanged(u => {
+      user = u;
+      isAdmin = !!(u && ADMIN_UID && u.uid === ADMIN_UID);
+      if (isAdmin && !suggestions) loadInbox(); else render();
+    });
+  }
+
+  // The Admin button only exists in the browser of the admin (open the site with ?admin once)
+  if (/[?&]admin\b/.test(location.search) || store.get('tm-admin', false)) {
+    store.set('tm-admin', true);
+    map.addControl({
+      onAdd() {
+        this.el = el('div', 'maplibregl-ctrl adm-ctrl');
+        const b = el('button', 'adm-open', isAdmin ? 'Admin' : 'Sign in');
+        openBtn = b;
+        b.type = 'button';
+        b.addEventListener('click', () => { panelOpen = !panelOpen; if (!panelOpen) cancelModes(); render(); });
+        this.el.append(b);
+        return this.el;
+      },
+      onRemove() { this.el.remove(); }
+    }, 'top-left');
+  }
+}
