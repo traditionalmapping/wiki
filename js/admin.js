@@ -37,7 +37,10 @@ const ADMIN_SIDES = [
 ];
 
 function initAdmin(map) {
-  if (typeof firebase === 'undefined' || !SUGGEST_FIREBASE.projectId) return;
+  if (typeof firebase === 'undefined' || !SUGGEST_FIREBASE.projectId) {
+    console.warn('Admin: Firebase is not loaded, so admin mode is off. Check the firebase scripts in index.html.');
+    return;
+  }
 
   let db, auth;
   try {
@@ -821,4 +824,8 @@ function initAdmin(map) {
     },
     onRemove() { this.el.remove(); }
   }, 'top-left');
+
+  if (WANTS_ADMIN) { panelOpen = true; render(); }
+  if (!auth) console.warn('Admin: firebase-auth-compat.js is missing in index.html, so sign-in cannot work.');
+  console.info('Admin: ready. ' + (WANTS_ADMIN ? 'Sign-in panel opened (?admin).' : 'Add ?admin to the address to sign in.'));
 }
